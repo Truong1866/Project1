@@ -94,9 +94,20 @@ ui:
   refresh_ms: 16
   tiles_per_page: 4
 
-# ---------- Discord ----------
+# ---------- Bộ đệm Video trong RAM ----------
+video:
+  ram_cache_mb: 512        # dung lượng RAM tối đa (MB) đệm frame JPEG đã qua AI cho mỗi video
+  jpeg_quality: 85         # chất lượng nén JPEG trong RAM (50..98)
+
+# ---------- Thông báo (Discord & Telegram Bot) ----------
 discord:
   enabled: true
   min_interval_sec: 2      # khoảng cách tối thiểu giữa 2 tin nhắn
   notify_video: false      # bật thì xử lý như lấy từ camera, tắt thì bỏ qua khối xử lý thông báo với video
-  web_hooks: []            # khai báo thật trong config.local.yaml
+  web_hooks: []            # khai báo trong giao diện ⚙ Cài đặt > Thông báo (lưu vào config.local.yaml)
+
+telegram:
+  enabled: false
+  min_interval_sec: 2      # khoảng cách tối thiểu giữa 2 tin nhắn
+  bot_token: ""            # token từ @BotFather (lưu vào config.local.yaml)
+  chat_id: ""              # Chat ID người nhận hoặc nhóm (có thể nhập nhiều ID cách nhau dấu phẩy)

@@ -21,6 +21,8 @@ class VideoGrid(QWidget):
     targetPicked = Signal(str, int)         # source_id, track_id  (nhấp chọn mục tiêu để focus)
     focusButtonClicked = Signal(str)        # nút 🎯 trên một ô
     focusCancelRequested = Signal()
+    togglePauseRequested = Signal(str)      # source_id
+    seekRequested = Signal(str, float)      # source_id, ratio (0..1)
 
     def __init__(self, pipeline, per_page: int = 4, parent=None):
         super().__init__(parent)
@@ -84,11 +86,16 @@ class VideoGrid(QWidget):
                 tile.doubleClicked.connect(self._on_double_clicked)
                 tile.targetClicked.connect(self.targetPicked)
                 tile.focusButtonClicked.connect(self.focusButtonClicked)
+                tile.togglePauseRequested.connect(self.togglePauseRequested)
+                tile.seekRequested.connect(self.seekRequested)
                 tile.set_pick_mode(self.pick_mode)
                 self._tiles[sid] = tile
         self._order = ids
         if self.selected_id not in ids:
             self.selected_id = None
+        if len(ids) >= 2 and self.selected_id is None:
+            # Khi có nhiều nguồn trên lưới, mặc định chọn ô đầu tiên để người dùng thấy rõ ô nào đang focus
+            self.selected_id = ids[0]
         if self._focus not in ids:
             self._focus = None
         if self.focus_sid not in ids:
@@ -129,15 +136,40 @@ class VideoGrid(QWidget):
         for t in self._tiles.values():
             t.set_pick_mode(on)
 
+    def active_video_id(self) -> str | None:
+        """Trả về source_id của ô đang được coi là focus trên lưới (chỉ ô này mới hiện thanh thời gian nếu là video)."""
+        if self.focus_sid in self._tiles:
+            return self.focus_sid
+        if self._focus in self._tiles:
+            return self._focus
+        if len(self._order) == 1:
+            return self._order[0]
+        if self.selected_id in self._tiles:
+            return self.selected_id
+        return None
+
+    def _sync_tile_focus_state(self) -> None:
+        active_sid = self.active_video_id()
+        for sid, t in self._tiles.items():
+            t.selected = (sid == self.selected_id)
+            t.set_video_focus(sid == active_sid)
+            t._place_controls()
+            t.update()
+
+    def select_source(self, sid: str | None) -> None:
+        if sid is not None and sid not in self._tiles:
+            return
+        self.selected_id = sid
+        self._sync_tile_focus_state()
+        if sid is not None:
+            self.selectionChanged.emit(sid)
+
     # ------------------------------------------------------------------ tương tác
     def _on_clicked(self, sid: str) -> None:
-        self.selected_id = sid
-        for s, t in self._tiles.items():
-            t.selected = (s == sid)
-            t.update()
-        self.selectionChanged.emit(sid)
+        self.select_source(sid)
 
     def _on_double_clicked(self, sid: str) -> None:
+        self.selected_id = sid
         self._focus = None if self._focus == sid else sid   # nhấp đúp: phóng to / thu nhỏ
         self._relayout()
 
@@ -175,6 +207,7 @@ class VideoGrid(QWidget):
 
         for sid, t in self._tiles.items():
             t.selected = (sid == self.selected_id)
+        self._sync_tile_focus_state()
         pages = self.page_count
         show_nav = pages > 1 and not self._focus
         self._nav.setVisible(show_nav)
@@ -198,6 +231,7 @@ class VideoGrid(QWidget):
         self._grid.setRowStretch(1, 0)
         for s, t in self._tiles.items():
             t.selected = (s == self.selected_id)
+        self._sync_tile_focus_state()
         self._nav.setVisible(False)
 
     # ------------------------------------------------------------------ làm mới từ timer

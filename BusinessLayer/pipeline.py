@@ -78,6 +78,12 @@ class SourceView:
     focus_mode: str = MODE_ECO
     focus_label: str = ""
     viewport: tuple | None = None      # (x1,y1,x2,y2) khung nhìn phóng to theo toạ độ ảnh gốc; None = toàn khung
+    # --- phát video từ RAM & điều khiển thời gian
+    paused: bool = False
+    position_sec: float = 0.0
+    duration_sec: float = 0.0
+    buffered_progress: float = 0.0
+    frame_annotated: bool = False      # True nếu frame từ RAM đã được vẽ sẵn kết quả AI
 
 
 class SourceContext:
@@ -85,19 +91,22 @@ class SourceContext:
                  motion: MotionDetector, tracker: ByteTracker, focus: FocusController):
         self.id, self.name, self.kind = sid, name, kind
         self.input, self.motion, self.tracker, self.focus = inp, motion, tracker, focus
-        # --- cổng AI
-        self.gate = IDLE
+        # --- cổng AI (riêng file video mở cổng ngay từ đầu để quét cả những giây đầu khi MOG2 chưa warmup xong)
+        now0 = time.perf_counter()
+        self.gate = ACTIVE if kind == SourceKind.FILE else IDLE
         self.motion_streak = 0
-        self.last_motion_time = 0.0
+        self.last_motion_time = now0 if kind == SourceKind.FILE else 0.0
         self.last_ai_time = 0.0
-        self.last_person_time = 0.0
+        self.last_person_time = now0 if kind == SourceKind.FILE else 0.0
         self.person_seen = False
         self.refractory_until = 0.0
         self.ai_pending = False
         self.motion_stale = False      # bộ phát hiện chuyển động đã bị bỏ qua một lúc (đang focus) -> cần reset
-        # --- bộ đếm khung đã xử lý
+        # --- bộ đếm khung đã xử lý & trạng thái đệm video RAM
         self.last_motion_fid = -1
         self.last_motion_ts = 0.0
+        self.last_seek_epoch = 0
+        self.ram_cursor_vidx = -1
         # --- dữ liệu cho UI (gán nguyên khối => đọc không cần khoá)
         self.tracks_view: list[TrackView] = []
         self.motion_boxes: list = []
@@ -134,6 +143,7 @@ class SmartVisionPipeline:
         self.tracker_cfg = cfg.section("tracker")
         self.face_cfg = cfg.section("face")
         self.event_cfg = cfg.section("events")
+        self.video_cfg = cfg.section("video")
 
         self.focus_cfg = cfg.section("focus")
         mode = str(self.focus_cfg.get("default_mode", MODE_ECO))
@@ -219,7 +229,11 @@ class SmartVisionPipeline:
         tracker = ByteTracker(tc.get("high_thresh", 0.5), tc.get("low_thresh", 0.1),
                               tc.get("new_track_thresh", 0.5), tc.get("match_thresh", 0.8),
                               tc.get("track_buffer", 30))
-        inp = InputManager(source, kind=kind, name=name, loop=loop)
+        inp = InputManager(
+            source, kind=kind, name=name, loop=loop,
+            ram_cache_mb=float(self.video_cfg.get("ram_cache_mb", 512)),
+            jpeg_quality=int(self.video_cfg.get("jpeg_quality", 85)),
+        )
         ctx = SourceContext(sid, name, kind, inp, motion, tracker, FocusController(self.focus_cfg))
         with self._lock:
             self._sources[sid] = ctx
@@ -240,12 +254,33 @@ class SmartVisionPipeline:
         with self._lock:
             return [(c.id, c.name, c.kind) for c in self._sources.values()]
 
+    def toggle_pause(self, sid: str) -> bool:
+        """Tạm dừng / tiếp tục phát nguồn video `sid`. Trả về trạng thái paused mới."""
+        ctx = self._sources.get(sid)
+        return ctx.input.toggle_pause() if ctx is not None else False
+
+    def set_paused(self, sid: str, paused: bool) -> bool:
+        ctx = self._sources.get(sid)
+        return ctx.input.set_paused(paused) if ctx is not None else False
+
+    def seek_source(self, sid: str, ratio: float) -> None:
+        """Tua nguồn video `sid` tới tỉ lệ `ratio` (0.0 .. 1.0) trên thanh thời gian."""
+        ctx = self._sources.get(sid)
+        if ctx is not None:
+            ctx.input.seek_ratio(ratio)
+
     def get_view(self, sid: str, aspect: float | None = None) -> SourceView | None:
         """aspect: tỉ lệ rộng/cao của widget sẽ hiển thị khung nhìn focus (camera ảo cần để tính viewport)."""
         ctx = self._sources.get(sid)
         if ctx is None:
             return None
-        fid, frame = ctx.input.get_frame()
+        snap = ctx.input.get_view_snapshot()
+        fid, frame = snap["render_id"], snap["frame"]
+        frame_annotated = bool(snap["annotated"])
+        if ctx.kind == SourceKind.FILE and (frame_annotated or snap["processed"]):
+            tracks = list(snap["tracks"])
+        else:
+            tracks = ctx.tracks_view
         fc = ctx.focus
         viewport, fstate, flabel = None, "idle", ""
         if fc.active:
@@ -255,8 +290,11 @@ class SmartVisionPipeline:
         return SourceView(
             source_id=sid, name=ctx.name, kind=ctx.kind, status=ctx.input.status, frame_id=fid, frame=frame,
             fps=ctx.input.measured_fps, progress=ctx.input.progress, gate=ctx.gate, ai_ms=ctx.ai_ms,
-            tracks=ctx.tracks_view, motion_boxes=ctx.motion_boxes, motion_rejected=ctx.motion_rejected,
-            focus_state=fstate, focus_mode=fc.mode, focus_label=flabel, viewport=viewport)
+            tracks=tracks, motion_boxes=ctx.motion_boxes, motion_rejected=ctx.motion_rejected,
+            focus_state=fstate, focus_mode=fc.mode, focus_label=flabel, viewport=viewport,
+            paused=ctx.input.paused, position_sec=ctx.input.position_sec,
+            duration_sec=ctx.input.duration_sec, buffered_progress=ctx.input.buffered_progress,
+            frame_annotated=frame_annotated)
 
     @property
     def notify_video(self) -> bool:
@@ -315,7 +353,7 @@ class SmartVisionPipeline:
             return False, "Chưa chọn ô video nào."
         if not self.ai_ready.is_set():
             return False, "Mô hình AI chưa sẵn sàng."
-        _, frame = ctx.input.get_frame()
+        _, frame = ctx.input.get_clean_frame()
         if frame is None:
             return False, "Nguồn chưa có khung hình."
         face = self.engine.largest_face(frame)
@@ -333,7 +371,12 @@ class SmartVisionPipeline:
         for ctx in ctxs:
             fc = ctx.focus
             fid = fc.ftrack.track_id if (fc.active and fc.ftrack is not None and fc.state != FocusState.LOST) else None
-            for t in list(ctx.tracks_view):
+            tracks = list(ctx.tracks_view)
+            if ctx.kind == SourceKind.FILE:
+                snap = ctx.input.get_view_snapshot()
+                if snap["annotated"] or snap["processed"]:
+                    tracks = list(snap["tracks"])
+            for t in tracks:
                 out.append({"sid": ctx.id, "source_name": ctx.name, "track_id": t.track_id, "label": t.label,
                             "kind": t.kind, "score": t.score, "focused": fid is not None and t.track_id == fid})
         return out
@@ -352,10 +395,13 @@ class SmartVisionPipeline:
             return False, "Nguồn không còn tồn tại."
         if not self.ai_ready.is_set():
             return False, "Mô hình AI chưa sẵn sàng."
-        tv = next((t for t in list(ctx.tracks_view) if t.track_id == track_id), None)
+        pool = list(ctx.tracks_view)
+        if not pool and ctx.kind == SourceKind.FILE:
+            pool = list(ctx.input.get_view_snapshot()["tracks"])
+        tv = next((t for t in pool if t.track_id == track_id), None)
         if tv is None:
             return False, "Mục tiêu không còn trong khung hình."
-        _, frame = ctx.input.get_frame()
+        _, frame = ctx.input.get_clean_frame()
         if frame is None:
             return False, "Nguồn chưa có khung hình."
         if self._focus_sid and self._focus_sid != sid:
@@ -389,6 +435,45 @@ class SmartVisionPipeline:
         self._reset_presence_tracking(ctx)
 
     # ================================================================== luồng chuyển động
+    def _on_video_seek(self, ctx: SourceContext, vidx: int, processed: bool,
+                       stored_tracks: tuple, seek_epoch: int, now: float) -> None:
+        """Làm sạch trạng thái chuyển động/tracker khi người dùng tua thanh thời gian hoặc phát lại video."""
+        ctx.last_seek_epoch = seek_epoch
+        ctx.ram_cursor_vidx = max(0, vidx) - 1
+        ctx.motion_boxes, ctx.motion_rejected = [], []
+        ctx.tracker.reset()
+        self._reset_presence_tracking(ctx)
+        ctx.motion.reset()
+        ctx.motion_stale = False
+        if processed:
+            ctx.tracks_view = list(stored_tracks)
+            ctx.gate = ACTIVE if stored_tracks else IDLE
+        else:
+            ctx.tracks_view = []
+            ctx.gate = ACTIVE
+            ctx.person_seen = False
+            ctx.last_person_time = now
+            ctx.last_motion_time = now
+            ctx.last_ai_time = 0.0
+
+    def _observe_cached_focus(self, ctx: SourceContext, frame: np.ndarray,
+                              stored_tracks: tuple, now: float) -> None:
+        """Khi phát lại đoạn video đã có sẵn kết quả AI trong RAM mà người dùng đang bật Focus,
+        tận dụng luôn box/định danh đã lưu để điều khiển camera ảo mượt mà không cần chạy lại GPU."""
+        fc = ctx.focus
+        if not fc.active or frame is None:
+            return
+        cands = [
+            Cand(
+                np.asarray(tv.box, dtype=np.float64),
+                float(tv.score or 0.9),
+                tv.track_id,
+                tv.label if tv.kind == "known" else (UNKNOWN if tv.kind == "unknown" else None),
+            )
+            for tv in stored_tracks
+        ]
+        fc.observe(cands, frame, now)
+
     def _motion_loop(self) -> None:
         interval = 1.0 / self.motion_fps
         while self._running:
@@ -397,8 +482,33 @@ class SmartVisionPipeline:
             for ctx in list(self._sources.values()):
                 fc = ctx.focus
                 focusing = fc.active and fc.state != FocusState.LOST
-                fid, frame = ctx.input.get_frame()
-                gap = 0.0 if focusing else interval           # focus: nhịp quét do FocusController quyết định
+                snap = ctx.input.get_motion_snapshot()
+                fid = snap["frame_id"]
+                frame = snap["clean_frame"]
+                vidx = snap["video_idx"]
+                processed = snap["processed"]
+                stored_tracks = snap["tracks"]
+                seek_epoch = snap["seek_epoch"]
+
+                if ctx.kind == SourceKind.FILE and seek_epoch != ctx.last_seek_epoch:
+                    self._on_video_seek(ctx, vidx, processed, stored_tracks, seek_epoch, now)
+
+                # Frame của file video đã được AI quét và lưu trong RAM -> dùng lại kết quả, không quét lại
+                if ctx.kind == SourceKind.FILE and processed:
+                    if fid == ctx.last_motion_fid:
+                        continue
+                    ctx.last_motion_fid, ctx.last_motion_ts = fid, now
+                    ctx.ram_cursor_vidx = max(ctx.ram_cursor_vidx, vidx)
+                    ctx.tracks_view = list(stored_tracks)
+                    ctx.motion_boxes, ctx.motion_rejected = [], []
+                    ctx.gate = ACTIVE if stored_tracks else IDLE
+                    if fc.active:
+                        self._observe_cached_focus(ctx, frame, stored_tracks, now)
+                    did_work = True
+                    continue
+
+                is_paused_file = (ctx.kind == SourceKind.FILE and ctx.input.paused)
+                gap = 0.0 if (focusing or is_paused_file) else interval
                 if frame is None or fid == ctx.last_motion_fid or now - ctx.last_motion_ts < gap:
                     continue
                 ctx.last_motion_fid, ctx.last_motion_ts = fid, now
@@ -415,11 +525,15 @@ class SmartVisionPipeline:
                         res = ctx.motion.update(frame)
                         ctx.motion_boxes, ctx.motion_rejected = res.boxes, res.rejected
                         self._update_gate(ctx, res.valid, now)
-                    if self._ai_due(ctx, now):
+                    if self._ai_due(ctx, now, force_immediate=is_paused_file):
                         ctx.ai_pending = True
                         ctx.last_ai_time = now
                         roi = fc.scan_roi(frame.shape, now) if focusing else None
-                        self._queue.put((ctx, frame, roi, now))
+                        self._queue.put((ctx, frame, roi, now, vidx, seek_epoch))
+                    elif (ctx.kind == SourceKind.FILE and ctx.gate == IDLE
+                          and not ctx.ai_pending and not ctx.tracks_view and vidx >= 0):
+                        ctx.input.mark_idle_frames(ctx.ram_cursor_vidx + 1, vidx, seek_epoch)
+                        ctx.ram_cursor_vidx = max(ctx.ram_cursor_vidx, vidx)
                 except Exception:
                     log.exception("Lỗi luồng chuyển động (%s)", ctx.name)
             if not did_work:
@@ -439,17 +553,19 @@ class SmartVisionPipeline:
             ctx.tracker.reset()
             ctx.motion.begin_window()
 
-    def _ai_due(self, ctx: SourceContext, now: float) -> bool:
+    def _ai_due(self, ctx: SourceContext, now: float, force_immediate: bool = False) -> bool:
         if ctx.ai_pending or not self.ai_ready.is_set():
             return False
         fc = ctx.focus
         if fc.active:
             if fc.state != FocusState.LOST:                    # ACQUIRE/TRACK: nhịp quét do focus quyết định
-                return now - ctx.last_ai_time >= fc.scan_interval()
+                return True if force_immediate else (now - ctx.last_ai_time >= fc.scan_interval())
             if ctx.gate != ACTIVE:                             # LOST + cổng đóng: quét thăm dò thưa để tìm lại mục tiêu
-                return now - ctx.last_ai_time >= 1.0 / self.lost_probe_fps
+                return True if force_immediate else (now - ctx.last_ai_time >= 1.0 / self.lost_probe_fps)
         if ctx.gate != ACTIVE:
             return False
+        if force_immediate:
+            return True
         moving = (now - ctx.last_motion_time) <= self.motion_hold
         fps = self.ai_fps if moving else self.idle_ai_fps
         return now - ctx.last_ai_time >= 1.0 / fps
@@ -593,33 +709,60 @@ class SmartVisionPipeline:
 
         while self._running:
             try:
-                ctx, frame, roi, ts = self._queue.get(timeout=0.2)
+                item = self._queue.get(timeout=0.2)
             except queue.Empty:
                 continue
+            if len(item) == 6:
+                ctx, frame, roi, ts, vidx, seek_epoch = item
+            else:
+                ctx, frame, roi, ts = item
+                vidx, seek_epoch = -1, 0
             try:
                 if ctx.id in self._sources:
-                    self._run_ai(ctx, frame, roi, ts)
+                    self._run_ai(ctx, frame, roi, ts, vidx=vidx, seek_epoch=seek_epoch)
             except Exception:
                 log.exception("Lỗi AI (%s)", ctx.name)
             finally:
                 ctx.ai_pending = False
 
-    def _run_ai(self, ctx: SourceContext, frame: np.ndarray, roi=None, ts: float | None = None) -> None:
+    def _commit_video_ram(self, ctx: SourceContext, vidx: int, seek_epoch: int) -> None:
+        """Vẽ và lưu kết quả AI vừa quét được vào trong video đang đệm ở RAM."""
+        if ctx.kind != SourceKind.FILE or vidx < 0:
+            return
+        max_backfill = max(2, int(round(max(1.0, ctx.input.fps) * 0.6)))
+        if seek_epoch == ctx.last_seek_epoch:
+            start_vidx = max(ctx.ram_cursor_vidx + 1, vidx - max_backfill)
+        else:
+            start_vidx = vidx
+        start_vidx = max(0, min(start_vidx, vidx))
+        ctx.input.commit_ai_result(start_vidx, vidx, ctx.tracks_view, seek_epoch)
+        if seek_epoch == ctx.last_seek_epoch:
+            ctx.ram_cursor_vidx = max(ctx.ram_cursor_vidx, vidx)
+            if ctx.gate == IDLE or not ctx.tracks_view:
+                ctx.input.clear_live_tracks(seek_epoch)
+
+    def _run_ai(self, ctx: SourceContext, frame: np.ndarray, roi=None, ts: float | None = None,
+                vidx: int = -1, seek_epoch: int = 0) -> None:
+        if ctx.kind == SourceKind.FILE and seek_epoch != ctx.input.seek_epoch:
+            return
         ts = ts if ts is not None else time.perf_counter()
         fc = ctx.focus
         if fc.active and fc.mode == MODE_ECO and fc.state == FocusState.TRACK:
-            self._run_focus_eco(ctx, frame, roi, ts)
+            self._run_focus_eco(ctx, frame, roi, ts, vidx=vidx, seek_epoch=seek_epoch)
         else:
-            self._run_normal_ai(ctx, frame, ts)
+            self._run_normal_ai(ctx, frame, ts, vidx=vidx, seek_epoch=seek_epoch)
 
     # ------------------------------------------------------------------ eco: chỉ quét vùng quanh mục tiêu
-    def _run_focus_eco(self, ctx: SourceContext, frame: np.ndarray, roi, ts: float) -> None:
+    def _run_focus_eco(self, ctx: SourceContext, frame: np.ndarray, roi, ts: float,
+                       vidx: int = -1, seek_epoch: int = 0) -> None:
         t0 = time.perf_counter()
         fc = ctx.focus
         if roi is not None:
             persons = self.engine.detect_persons_roi(frame, roi)    # chỉ quét ROI, không đụng phần còn lại của khung
         else:
             persons = self.engine.detect_persons(frame)
+        if ctx.kind == SourceKind.FILE and seek_epoch != ctx.input.seek_epoch:
+            return
         cands = [Cand(np.asarray(p["box"], dtype=np.float64), float(p["confidence"])) for p in persons]
         match = fc.observe(cands, frame, ts)                         # ghép đúng mục tiêu, cập nhật Kalman + ROI kế tiếp
         now = time.perf_counter()
@@ -632,16 +775,20 @@ class SmartVisionPipeline:
                 self._apply_face(ctx, ft, self.engine.process_faces(frame, ft.tlbr), frame)
             ctx.tracks_view = [self._to_view(ft, now, focused=True)]
         ctx.ai_ms = (time.perf_counter() - t0) * 1000
+        self._commit_video_ram(ctx, vidx, seek_epoch)
         if fc.state == FocusState.LOST:                              # mất mục tiêu -> về trạng thái bình thường
             log.info("[%s] Mất mục tiêu focus, quay về chế độ bình thường.", ctx.name)
             self._focus_to_normal(ctx, now)
 
     # ------------------------------------------------------------------ bình thường (và full / ACQUIRE / LOST)
-    def _run_normal_ai(self, ctx: SourceContext, frame: np.ndarray, ts: float) -> None:
+    def _run_normal_ai(self, ctx: SourceContext, frame: np.ndarray, ts: float,
+                       vidx: int = -1, seek_epoch: int = 0) -> None:
         t0 = time.perf_counter()
         now = time.perf_counter()
 
         persons = self.engine.detect_persons(frame)
+        if ctx.kind == SourceKind.FILE and seek_epoch != ctx.input.seek_epoch:
+            return
         dets = np.array([[*p["box"], p["confidence"]] for p in persons], dtype=np.float32).reshape(-1, 5)
         tracks = ctx.tracker.update(dets)
 
@@ -675,6 +822,9 @@ class SmartVisionPipeline:
         focusing = fc.active and fc.state in (FocusState.ACQUIRE, FocusState.TRACK)
         if ctx.gate == ACTIVE and not focusing and not tracks and now - ctx.last_person_time > self.no_person_timeout:
             self._close_gate(ctx, now)
+
+        # Vẽ và lưu kết quả AI vừa có được vào trong video đang đệm ở RAM
+        self._commit_video_ram(ctx, vidx, seek_epoch)
 
         # --- Presence tracking: phát sự kiện ENTER / EXIT / OCCLUDED theo vòng đời track
         if ctx.kind == SourceKind.FILE and not self._notify_video:
