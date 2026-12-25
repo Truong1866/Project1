@@ -1,0 +1,62 @@
+
+[project]
+name = "project1"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+
+dependencies = [
+    # Face recognition
+    "insightface==2.0",
+
+    # Object detection
+    "ultralytics==8.4.163",
+
+    # ONNX Runtime - OpenVINO only
+    "onnxruntime-openvino==1.24.1",
+    "openvino==2026.4.1",
+
+    # Numerical computing
+    "numpy==1.26.4",
+    "scipy==1.17.1",
+
+    # Computer vision
+    "opencv-python==4.11.0.86",
+
+    # Vector search
+    "faiss-cpu==1.15.1",
+
+    # GUI
+    "pyside6==6.11.2",
+
+    # NVIDIA GPU acceleration for PyTorch
+    "torch==2.10.0",
+    "torchvision==0.25.0",
+]
+
+[dependency-groups]
+dev = [
+    "scipy-stubs==1.17.1.5",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
+
+[tool.uv]
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+# InsightFace normally installs onnxruntime.
+# We use onnxruntime-openvino as its replacement.
+exclude-dependencies = [
+    {
+        package = { name = "insightface", version = "2.0" },
+        dependencies = ["onnxruntime"],
+    },
+]

@@ -12,7 +12,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+                               QPushButton, QSplitter, QVBoxLayout, QWidget)
 
 from BusinessLayer.input_manager import SourceKind
 from PresentLayer.Component.event_list import EventList
@@ -141,13 +142,16 @@ class MainWindow(QMainWindow):
         self._wire_settings()
         self.grid.removeRequested.connect(self._remove_source)
 
-        # ---- focus
+        # ---- điều khiển phát video (Pause / Tua) & focus
+        self.grid.togglePauseRequested.connect(self._toggle_video_pause)
+        self.grid.seekRequested.connect(self._seek_video)
         self.grid.targetPicked.connect(self._start_focus)
         self.grid.focusButtonClicked.connect(self._on_tile_focus_button)
         self.grid.focusCancelRequested.connect(self._cancel_focus)
         self.targets.focusRequested.connect(self._start_focus)
         self.targets.cancelRequested.connect(self._cancel_focus)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._cancel_focus)
+        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._on_space_shortcut)
 
         # ---- sự kiện AI -> UI
         self._bridge = _Bridge()
@@ -313,9 +317,28 @@ class MainWindow(QMainWindow):
             return
         self._stop_webcam()
         self.settings.set_mode(MODE_FILE)
+        last_sid = None
         for p in paths:
-            self.pipeline.add_source(p, kind=SourceKind.FILE, name=Path(p).name)  # tự chạy + tự phát hiện
+            last_sid = self.pipeline.add_source(p, kind=SourceKind.FILE, name=Path(p).name)  # tự chạy + tự phát hiện
         self._sync_sources()
+        if len(self.pipeline.list_sources()) >= 2 and last_sid is not None:
+            self.grid.select_source(last_sid)
+
+    def _toggle_video_pause(self, sid: str) -> None:
+        self.pipeline.toggle_pause(sid)
+        self.grid.refresh()
+
+    def _seek_video(self, sid: str, ratio: float) -> None:
+        self.pipeline.seek_source(sid, float(ratio))
+        self.grid.refresh()
+
+    def _on_space_shortcut(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+            return
+        sid = self.grid.active_video_id()
+        if sid:
+            self._toggle_video_pause(sid)
 
     def _remove_source(self, sid: str) -> None:
         if sid == self._webcam_id:

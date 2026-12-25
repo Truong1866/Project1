@@ -94,6 +94,11 @@ ui:
   refresh_ms: 16
   tiles_per_page: 4
 
+# ---------- Bộ đệm Video trong RAM ----------
+video:
+  ram_cache_mb: 512        # dung lượng RAM tối đa (MB) đệm frame JPEG đã qua AI cho mỗi video
+  jpeg_quality: 85         # chất lượng nén JPEG trong RAM (50..98)
+
 # ---------- Discord ----------
 discord:
   enabled: true

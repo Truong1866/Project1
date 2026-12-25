@@ -18,3 +18,5 @@ input.jpg
 DataLayer/events.db
 datasets
 skills
+.agents
+.gemini
