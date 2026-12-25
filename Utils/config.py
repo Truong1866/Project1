@@ -49,3 +49,24 @@ class Config:
         value = self.get(key, default)
         p = Path(str(value))
         return p if p.is_absolute() else self.root / p
+
+    def update_local(self, patch: dict) -> None:
+        """Cập nhật cấu hình vào bộ nhớ hiện tại và lưu bền vững vào config.local.yaml (không đẩy lên Git)."""
+        if not isinstance(patch, dict):
+            return
+        _deep_merge(self._data, copy.deepcopy(patch))
+        local_path = self.root / "config.local.yaml"
+        local_data: dict = {}
+        if local_path.exists():
+            try:
+                with open(local_path, encoding="utf-8") as f:
+                    loaded = yaml.safe_load(f)
+                    if isinstance(loaded, dict):
+                        local_data = loaded
+            except Exception:
+                local_data = {}
+        _deep_merge(local_data, copy.deepcopy(patch))
+        tmp_path = local_path.with_suffix(".yaml.tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(local_data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+        tmp_path.replace(local_path)

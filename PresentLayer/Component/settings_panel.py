@@ -1,13 +1,14 @@
 """Bảng cài đặt nổi ở GÓC TRÊN BÊN TRÁI: nguồn video, thông số phát hiện, đăng ký khuôn mặt."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QRadioButton, QSpinBox,
                                QStackedWidget, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from BusinessLayer.input_manager import SourceKind
 from PresentLayer.Component.focus_settings import build_focus_tab
+from PresentLayer.Component.notify_settings import build_notify_tab
 
 MODE_WEBCAM, MODE_STREAM, MODE_FILE = SourceKind.WEBCAM, SourceKind.STREAM, SourceKind.FILE
 _PAGE = {None: 0, MODE_WEBCAM: 1, MODE_STREAM: 2, MODE_FILE: 3}
@@ -31,11 +32,13 @@ class SettingsPanel(QFrame):
     settingChanged = Signal(str, object)
     registerFaceRequested = Signal(str)
     deleteFaceRequested = Signal(str)
+    notifySettingsChanged = Signal(dict)
+    testNotifyRequested = Signal(str, dict)
 
     def __init__(self, defaults: dict, parent=None):
         super().__init__(parent)
         self.setObjectName("SettingsPanel")
-        self.setFixedWidth(380)
+        self.setFixedWidth(430)
         self._silent = False
 
         root = QVBoxLayout(self)
@@ -53,12 +56,37 @@ class SettingsPanel(QFrame):
         head.addWidget(close)
         root.addLayout(head)
 
-        tabs = QTabWidget()
-        tabs.addTab(self._build_sources(), "Nguồn")
-        tabs.addTab(self._build_detection(defaults), "Phát hiện")
-        tabs.addTab(self._build_faces(), "Khuôn mặt")
-        tabs.addTab(build_focus_tab(self, defaults), "Focus")
-        root.addWidget(tabs)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_sources(), "Nguồn")
+        self.tabs.addTab(self._build_detection(defaults), "Phát hiện")
+        self.tabs.addTab(self._build_faces(), "Khuôn mặt")
+        self.tabs.addTab(build_focus_tab(self, defaults), "Focus")
+        self.tabs.addTab(build_notify_tab(self, defaults), "Thông báo")
+        self.tabs.currentChanged.connect(lambda _: self.request_relayout())
+        root.addWidget(self.tabs)
+
+    def request_relayout(self) -> None:
+        """Cập nhật lại chiều cao bảng cài đặt nổi khi đóng/mở các vùng nhập liệu."""
+        QTimer.singleShot(0, self.adjustSize)
+
+    def set_notify_status(self, channel: str, ok: bool, msg: str, busy: bool = False) -> None:
+        """Hiển thị kết quả Lưu / Gửi thử ngay dưới khung cấu hình Discord hoặc Telegram."""
+        if channel == "discord":
+            lbl, btn = getattr(self, "lbl_discord_status", None), getattr(self, "btn_discord_test", None)
+        else:
+            lbl, btn = getattr(self, "lbl_telegram_status", None), getattr(self, "btn_telegram_test", None)
+        if btn is not None:
+            btn.setEnabled(not busy)
+            btn.setText("Đang gửi..." if busy else "Gửi thử")
+        if lbl is not None:
+            if not msg:
+                lbl.hide()
+            else:
+                color = "#9aa4b5" if busy else ("#22c55e" if ok else "#f87171")
+                lbl.setStyleSheet(f"color:{color};font-size:12px;")
+                lbl.setText(msg)
+                lbl.show()
+        self.request_relayout()
 
     # ================================================================== tab Nguồn
     def _build_sources(self) -> QWidget:
@@ -208,16 +236,11 @@ class SettingsPanel(QFrame):
         self.chk_motion = QCheckBox("Hiện vùng chuyển động (gỡ lỗi)")
         self.chk_motion.toggled.connect(lambda v: self.settingChanged.emit("show_motion", v))
 
-        self.chk_notify_video = QCheckBox("Gửi thông báo cho video file (mặc định tắt)")
-        self.chk_notify_video.setChecked(bool(d.get("notify_video", False)))
-        self.chk_notify_video.toggled.connect(lambda v: self.settingChanged.emit("notify_video", v))
-
         form.addRow("Vùng chuyển động tối thiểu", self.spin_area)
         form.addRow("AI chạy tối đa (lần/giây)", self.spin_fps)
         form.addRow("Ngưỡng nhận diện người", self.spin_conf)
         form.addRow("Ngưỡng khuôn mặt (cosine)", self.spin_face)
         form.addRow(self.chk_motion)
-        form.addRow(self.chk_notify_video)
         form.addRow(_note(
             "Vùng chuyển động nhỏ hơn mức tối thiểu bị bỏ qua. Tăng giá trị nếu cây, côn trùng vẫn làm AI chạy. "
             "Bật gỡ lỗi để xem khung vàng (hợp lệ) và khung xám (đã bị lọc)."))

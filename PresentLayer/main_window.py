@@ -8,6 +8,7 @@ FOCUS:
 """
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QFrame, QHBoxLayo
                                QPushButton, QSplitter, QVBoxLayout, QWidget)
 
 from BusinessLayer.input_manager import SourceKind
+from BusinessLayer.notification_manager import NotificationManager
 from PresentLayer.Component.event_list import EventList
 from PresentLayer.Component.settings_panel import MODE_FILE, MODE_STREAM, MODE_WEBCAM, SettingsPanel
 from PresentLayer.Component.target_list import TargetList
@@ -41,7 +43,7 @@ QToolButton:hover { background:#252c3b; color:white; }
 QLineEdit, QSpinBox, QDoubleSpinBox { background:#0f1218; border:1px solid #2b3342; border-radius:5px; padding:5px 7px; }
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color:#4f8cff; }
 QTabWidget::pane { border:1px solid #2b3342; border-radius:8px; top:-1px; }
-QTabBar::tab { padding:7px 14px; background:transparent; color:#9aa4b5; }
+QTabBar::tab { padding:7px 10px; background:transparent; color:#9aa4b5; }
 QTabBar::tab:selected { color:white; border-bottom:2px solid #4f8cff; }
 QListWidget, QTableWidget { background:#0f1218; border:1px solid #2b3342; border-radius:6px; }
 QListWidget::item:selected, QTableWidget::item:selected { background:#25365a; }
@@ -51,14 +53,15 @@ QSplitter::handle { background:#262c38; width:1px; height:1px; }
 
 
 class _Bridge(QObject):
-    """Chuyển sự kiện từ luồng AI sang luồng giao diện (Qt tự xếp hàng tín hiệu liên luồng)."""
+    """Chuyển sự kiện từ luồng AI / mạng sang luồng giao diện (Qt tự xếp hàng tín hiệu liên luồng)."""
     event = Signal(dict)
+    notifyTestDone = Signal(str, bool, str)
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, cfg, pipeline, bus, db, initial_sources: list[str] | None = None):
+    def __init__(self, cfg, pipeline, bus, db, initial_sources: list[str] | None = None, notifier=None):
         super().__init__()
-        self.cfg, self.pipeline, self.db = cfg, pipeline, db
+        self.cfg, self.pipeline, self.db, self.notifier = cfg, pipeline, db, notifier
         self._webcam_id: str | None = None
         self._armed = False                      # đang chờ người dùng chọn mục tiêu để focus
         self._focus_msg = ""
@@ -127,6 +130,7 @@ class MainWindow(QMainWindow):
         self.btn_events.toggled.connect(self.side.setVisible)
 
         # ---- bảng cài đặt nổi (góc trên trái)
+        ncfg = notifier.get_settings() if notifier is not None else {}
         defaults = {
             "min_area_ratio": cfg.get("motion.min_area_ratio", 0.003),
             "ai_fps": cfg.get("detection.ai_fps", 10),
@@ -136,6 +140,12 @@ class MainWindow(QMainWindow):
             "focus_zoom": cfg.get("focus.zoom_margin", 1.8),
             "focus_smooth": cfg.get("focus.smooth_time", 0.25),
             "notify_video": pipeline.notify_video,
+            "discord_enabled": ncfg.get("discord_enabled", False),
+            "discord_webhooks": ncfg.get("discord_webhooks", ""),
+            "telegram_enabled": ncfg.get("telegram_enabled", False),
+            "telegram_bot_token": ncfg.get("telegram_bot_token", ""),
+            "telegram_chat_id": ncfg.get("telegram_chat_id", ""),
+            "notify_min_interval": ncfg.get("min_interval_sec", cfg.get("discord.min_interval_sec", 2)),
         }
         self.settings = SettingsPanel(defaults, parent=central)
         self.settings.set_people(db.list_people())
@@ -153,9 +163,10 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._cancel_focus)
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._on_space_shortcut)
 
-        # ---- sự kiện AI -> UI
+        # ---- sự kiện AI / mạng -> UI
         self._bridge = _Bridge()
         self._bridge.event.connect(self.events.add_event)
+        self._bridge.notifyTestDone.connect(self._on_test_notify_done)
         bus.subscribe("*", self._bridge.event.emit)
 
         # ---- vòng làm mới giao diện (độc lập với AI)
@@ -274,6 +285,8 @@ class MainWindow(QMainWindow):
         s.settingChanged.connect(self._on_setting)
         s.registerFaceRequested.connect(self._register_face)
         s.deleteFaceRequested.connect(self._delete_face)
+        s.notifySettingsChanged.connect(self._on_notify_settings)
+        s.testNotifyRequested.connect(self._on_test_notify)
 
     def _sync_sources(self) -> None:
         infos = self.pipeline.list_sources()
@@ -346,12 +359,37 @@ class MainWindow(QMainWindow):
         self.pipeline.remove_source(sid)
         self._sync_sources()
 
-    # ------------------------------------------------------------------ thông số
+    # ------------------------------------------------------------------ thông số & kênh thông báo
     def _on_setting(self, key: str, value) -> None:
         if key == "show_motion":
             self.grid.show_motion = bool(value)
         else:
             self.pipeline.apply_settings(**{key: value})
+
+    def _on_notify_settings(self, payload: dict) -> None:
+        channel = payload.get("_channel")
+        clean = {k: v for k, v in payload.items() if not k.startswith("_")}
+        if "notify_video" in clean:
+            self.pipeline.apply_settings(notify_video=clean["notify_video"])
+        if self.notifier is not None:
+            ok, msg = self.notifier.update_settings(**clean)
+            if channel in ("discord", "telegram"):
+                self.settings.set_notify_status(channel, ok, msg, busy=False)
+
+    def _on_test_notify(self, channel: str, payload: dict) -> None:
+        clean = {k: v for k, v in payload.items() if not k.startswith("_")}
+        if self.notifier is not None:
+            self.notifier.update_settings(**clean)
+        self.settings.set_notify_status(channel, True, "Đang gửi tin nhắn thử...", busy=True)
+
+        def _worker():
+            ok, msg = NotificationManager.test_channel(channel, **clean)
+            self._bridge.notifyTestDone.emit(channel, ok, msg)
+
+        threading.Thread(target=_worker, name=f"TestNotify-{channel}", daemon=True).start()
+
+    def _on_test_notify_done(self, channel: str, ok: bool, msg: str) -> None:
+        self.settings.set_notify_status(channel, ok, msg, busy=False)
 
     # ------------------------------------------------------------------ khuôn mặt
     def _register_face(self, name: str) -> None:

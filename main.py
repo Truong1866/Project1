@@ -5,7 +5,7 @@
 """
 import argparse
 import sys
-from BusinessLayer.discord_notifier import DiscordNotifier
+from BusinessLayer.notification_manager import NotificationManager
 try:  # nạp OpenVINO TRƯỚC cv2 / onnxruntime (tránh xung đột DLL trên một số máy Windows)
     import openvino  # noqa: F401
 except ImportError:
@@ -35,10 +35,10 @@ def main() -> int:
     repo = EventRepository(SQLiteDB(cfg.path("events.db_path", "DataLayer/events.db")))
     bus = EventBus()
     pipeline = SmartVisionPipeline(cfg, db=db, bus=bus, event_repo=repo)
-    notifier = DiscordNotifier.from_config(cfg, bus)  # None nếu chưa cấu hình webhook
+    notifier = NotificationManager.from_config(cfg, bus)
 
     app = QApplication(sys.argv)
-    window = MainWindow(cfg, pipeline, bus, db, initial_sources=args.sources)
+    window = MainWindow(cfg, pipeline, bus, db, initial_sources=args.sources, notifier=notifier)
     window.show()
     pipeline.start()
     code = app.exec()
