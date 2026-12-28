@@ -13,7 +13,6 @@ Tools/benchmark/runs
 DataLayer/known_faces.pkl
 Tools/benchmark/yolov8n_*
 Tools/benchmark/yolov*
-Tests
 Data
 logs
 input.jpg

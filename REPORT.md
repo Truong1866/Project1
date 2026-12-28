@@ -186,22 +186,44 @@ Dựa trên số liệu thực nghiệm trong [Models/evuluation.txt](Tools/benc
 
 ---
 
-### 3.2. Mô hình phát hiện & nhận diện khuôn mặt: InsightFace (`buffalo_s`) + Cosine Vector DB
+### 3.2. Mô hình phát hiện & nhận diện khuôn mặt: InsightFace (`buffalo_s` / `buffalo_m` / `hyprid`) + Cosine Vector DB
 
-Được đóng gói trong [face_recognizer.py](BusinessLayer/Inference/face_recognizer.py) và [vector_db.py](DataLayer/vector_db.py):
+Được đóng gói trong [face_recognizer.py](BusinessLayer/Inference/face_recognizer.py) và [vector_db.py](DataLayer/vector_db.py), hệ thống chỉ nạp đúng 2 module cần thiết (`allowed_modules=["detection", "recognition"]`), loại bỏ hoàn toàn các module thừa (3D/2D landmarks, giới tính/tuổi), nhờ đó riêng `buffalo_s` giảm bộ nhớ nạp từ **159 MB xuống còn 15.39 MB (~90%)**:
+- **`buffalo_s` *(Mặc định — 15.39 MB)***: `det_500m.onnx` (SCRFD-500M, 2.5 MB) + `w600k_mbf.onnx` (MobileFaceNet, 13 MB).
+- **`buffalo_m` *(169.44 MB)***: `det_2.5g.onnx` (SCRFD-2.5G, 3.2 MB) + `w600k_r50.onnx` (ResNet50, 167 MB).
+- **`hyprid` *(168.71 MB)***: Lai giữa detector siêu nhẹ `det_500m.onnx` (2.5 MB) và model trích xuất mạnh `w600k_r50.onnx` (ResNet50, 167 MB).
 
-- **So sánh các gói model khuôn mặt trong thư mục `Models/face_models/models/`**:
-  - `buffalo_m` (313 MB): Dùng `det_2.5g.onnx` + `w600k_r50.onnx` (ResNet50, 167 MB) — nặng, tốn băng thông iGPU.
-  - `hyprid` (169 MB): Lai giữa detector nhẹ `det_500m.onnx` (2.5 MB) và recognizer nặng `w600k_r50.onnx` (167 MB) — tạo sẵn để benchmark đối chứng qua [bench_mark_IF.py](Tools/benchmark/bench_mark_IF.py).
-  - **`buffalo_s` *(Đang dùng, tinh gọn còn 15.5 MB)***: Hệ thống chỉ nạp đúng 2 module `allowed_modules=["detection", "recognition"]`, gồm:
-    1. **`det_500m.onnx` (2.5 MB — SCRFD-500M)**: Phát hiện khuôn mặt và 5 điểm mốc (landmarks) để căn chỉnh khuôn mặt ở độ phân giải `det_size = [320, 320]`, `det_thresh = 0.50`.
-    2. **`w600k_mbf.onnx` (13 MB — MobileFaceNet huấn luyện trên WebFace600K)**: Trích xuất vector đặc trưng chuẩn hóa L2 kích thước **512 chiều**.
-    - Nhờ loại bỏ 3 module thừa (`1k3d68.onnx` 137 MB, `2d106det.onnx` 4.8 MB, `genderage.onnx` 1.3 MB), bộ nhớ nạp thực tế giảm từ **159 MB xuống còn 15.5 MB (~90%)**!
+#### Bảng đánh giá thực nghiệm 3 model khuôn mặt trên phần cứng thực tế (từ [Models/face_evaluation.csv](Models/face_evaluation.csv))
+- **Phần cứng thực thi**: CPU `13th Gen Intel(R) Core(TM) i7-1355U` + iGPU `Intel(R) Iris(R) Xe Graphics` (YOLO chạy `OpenVINO GPU`, InsightFace chạy `ONNX Runtime OpenVINO EP GPU_FP16`).
+- **Bộ dữ liệu chuẩn dùng chung**: **LFW (*Labeled Faces in the Wild*)** — tập con cố định gồm **50 người × 10 ảnh/người = 500 ảnh thật** (124,750 cặp xác minh gồm 2,250 cặp cùng người và 122,500 cặp khác người) đa dạng góc nghiêng, ánh sáng, kính mắt, biểu cảm và hậu cảnh, thực thi bằng [evaluate_face_models.py](Tools/benchmark/evaluate_face_models.py).
 
-- **Tối ưu tốc độ & độ chính xác khi nhận diện**:
-  - **Tăng tốc phần cứng**: Chạy qua `ONNX Runtime` với `OpenVINOExecutionProvider` (`device_type = GPU_FP16`), có cơ chế hậu kiểm `_check_real_providers()` để phát hiện sớm nếu ORT âm thầm lùi về CPU, và `warmup()` biên dịch sẵn kernel GPU.
-  - **Thu hẹp vùng tìm kiếm**: Chỉ quét 60% phần trên của khung người (`head_ratio = 0.60`), loại bỏ mặt quá nhỏ `< 36 px` (`min_face_px = 36`), giới hạn tối đa `2 mặt / lượt AI` (`max_per_run = 2`) và giãn cách thời gian quét lại (`interval_pending = 0.30s`, `interval_unknown = 1.50s`; chế độ Focus giảm tần suất còn `1.0s` / `3.0s`).
-  - **So khớp vector & bỏ phiếu đa khung**: `FaceDatabase` lưu tối đa `8 mẫu` nhiều góc nhìn mỗi người (tập tin JSON+NPZ). Khi truy vấn, toàn bộ ma trận `(N_mẫu, 512)` được nhân vô hướng một lần bằng NumPy (`sims = matrix @ emb`), lấy điểm Cosine lớn nhất từng người so với ngưỡng `threshold = 0.45`. Phải đạt `2 phiếu khớp` mới chốt tên *Người quen* hoặc `3 phiếu không khớp` mới chốt *Người lạ*, triệt tiêu tình trạng nhảy nhãn khi người quay nghiêng hoặc bị mờ chuyển động.
+| Face Model | Chế độ YOLO | Kích thước (MB) | Face Detect (%) | Avg Det Score | **ROC-AUC** | **EER (%)** | **TAR@FAR=0.1%** | **$d'$** | **Rank-1 (%)** | **E2E Rank-1 (%)** | YOLO (ms) | Face Det (ms) | Face Rec (ms) | **Pipeline (ms)** | **Tổng TG (s)** | **FPS** |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`buffalo_s`** | `none` *(riêng 2 model mặt)* | **15.39** | 100.0 | 0.7662 | 0.9879 | 2.12 | 97.87 | 5.64 | 99.60 | **99.60** | 0.00 | 7.69 | **7.06** | **16.27** | **8.14** | **61.5** |
+| `buffalo_m` | `none` *(riêng 2 model mặt)* | 169.44 | 100.0 | 0.7906 | 0.9760 | 5.31 | 94.27 | 4.88 | 98.40 | 98.40 | 0.00 | 16.60 | 24.55 | 46.19 | 23.10 | 21.7 |
+| **`hyprid`** | `none` *(riêng 2 model mặt)* | 168.71 | 100.0 | 0.7662 | **0.9886** | **2.12** | **97.87** | **6.54** | **99.60** | **99.60** | 0.00 | **4.63** | 22.85 | 32.06 | 16.03 | 31.2 |
+| **`buffalo_s`** | **`yolov8n_640`** *(Mặc định)* | **21.75** | 99.4 | 0.7577 | 0.9924 | 1.13 | 98.88 | 6.18 | 99.80 | 99.20 | **13.16** | **6.02** | **6.87** | **26.98** | **13.49** | **37.1** |
+| `buffalo_m` | `yolov8n_640` | 175.80 | 99.4 | 0.7737 | 0.9897 | 1.92 | 98.07 | 6.67 | 99.40 | 98.80 | 15.56 | 18.04 | 26.70 | 63.44 | 31.72 | 15.8 |
+| **`hyprid`** | `yolov8n_640` | 175.07 | 99.4 | 0.7577 | **0.9940** | **1.11** | **98.88** | **7.51** | **99.80** | **99.20** | 15.20 | 6.32 | 26.89 | 51.72 | 25.86 | 19.3 |
+| **`buffalo_s`** | `yolov8s_640` | 37.01 | 99.4 | 0.7570 | 0.9953 | 0.72 | 99.28 | 6.47 | **100.00** | **99.40** | 29.60 | 6.39 | **7.93** | **44.90** | **22.45** | **22.3** |
+| `buffalo_m` | `yolov8s_640` | 191.07 | 99.4 | 0.7724 | 0.9854 | 2.35 | 97.57 | 6.23 | 99.80 | 99.20 | 27.69 | 15.39 | 25.92 | 71.69 | 35.85 | 14.0 |
+| **`hyprid`** | **`yolov8s_640`** *(Chuẩn nhất)* | 190.33 | 99.4 | 0.7570 | **0.9972** | **0.71** | **99.28** | **8.04** | **100.00** | **99.40** | 23.67 | **4.73** | 22.55 | 53.46 | 26.73 | 18.7 |
+
+#### Phân tích sâu kết quả đánh giá khuôn mặt
+1. **Hiệu quả nổi bật của `buffalo_s` (Cấu hình mặc định)**:
+   - Nhanh gấp **2.84×** so với `buffalo_m` (`16.27 ms` vs `46.19 ms` khi đánh giá riêng; `26.98 ms / 37.1 FPS` khi chạy trọn luồng cùng `yolov8n_640`) và chỉ tốn **15.39 MB** bộ nhớ model.
+   - Dù nhẹ gấp 11 lần, `buffalo_s` vẫn đạt độ chính xác định danh **Rank-1 = 99.60% – 100.00%** (`ROC-AUC = 0.9879 – 0.9953`, `EER` giảm xuống chỉ còn **`0.72%`** khi đi cùng `yolov8s_640`), đặc biệt phù hợp khi chạy đồng thời nhiều camera (lưới 2×2) trên 1 iGPU.
+2. **`hyprid` vượt trội hoàn toàn `buffalo_m` ở cả tốc độ lẫn độ chính xác**:
+   - Nhờ thay `det_2.5g.onnx` (`15.4 – 18.0 ms`) bằng `det_500m.onnx` (`4.6 – 6.3 ms`) kết hợp backbone mạnh `w600k_r50.onnx`, **`hyprid` nhanh hơn `buffalo_m` từ 25% đến 44%** (`32.06 ms` vs `46.19 ms` không YOLO; `53.46 ms` vs `71.69 ms` với `yolov8s`).
+   - Đồng thời `hyprid` đạt khả năng phân tách người quen / người lạ ($d'$) cao nhất toàn bảng (**`d' = 7.51`** với `yolov8n` và **`8.04`** với `yolov8s`, `ROC-AUC = 0.9972`, `EER = 0.71%`).
+   - Khi ghép **`yolov8n_640` + `hyprid`**, nhờ `yolov8n` nhẹ (~15 ms), tổng luồng chỉ mất `51.72 ms` (**19.3 FPS**), hiện thực hóa đúng chiến lược *"dùng YOLOv8n để dành tài nguyên cho mô hình trích xuất khuôn mặt mạnh hơn"*.
+3. **Vai trò lọc nhiễu hậu cảnh của bước tiền xử lý YOLO**:
+   - So với chạy trực tiếp (`none`), việc khoanh vùng đúng chủ thể bằng `yolov8n_640` hoặc `yolov8s_640` trước khi đưa vào InsightFace giúp loại bỏ khuôn mặt phụ ở nền sau, làm **giảm `EER` từ 2× đến 3×** (`buffalo_s`: `2.12% → 0.72%`; `hyprid`: `2.12% → 0.71%`) và nâng **Rank-1 lên 100.00%** (trên 497/500 ảnh bắt được mặt).
+4. **Phát hiện và khắc phục lỗi thư viện trong quá trình đánh giá**:
+   - Quá trình đánh giá thực nghiệm đã phát hiện lỗi tương thích của gói `insightface==2.0` với `scikit-image>=0.26` trong `face_align.estimate_norm` (`tform.from_estimate` không gán lại biến trả về khiến ma trận biến đổi luôn là ma trận đơn vị). Bản vá tự động `_patch_insightface_align()` đã được tích hợp trực tiếp vào [face_recognizer.py](BusinessLayer/Inference/face_recognizer.py), khôi phục toàn bộ độ chính xác nhận diện từ mức lỗi (~11% Rank-1) lên chuẩn thực tế (**99.6% – 100% Rank-1**).
+5. **Tối ưu tốc độ & độ chính xác khi vận hành thực tế**:
+   - **Tăng tốc phần cứng**: Chạy `OpenVINOExecutionProvider (GPU_FP16)` có hậu kiểm `_check_real_providers()` và `warmup()` biên dịch sẵn kernel GPU.
+   - **Thu hẹp vùng tìm kiếm & bỏ phiếu đa khung**: Chỉ quét 60% phần trên của khung người toàn thân (`head_ratio = 0.60`), bỏ mặt nhỏ `< 36 px`, tối đa `2 mặt / lượt AI` (`max_per_run = 2`), so khớp Cosine ma trận NumPy (`threshold = 0.45` — đạt `99.86% – 99.97%` accuracy với `FAR < 0.1%` trên LFW, lưu tối đa `8 mẫu`/người dạng JSON+NPZ) và bỏ phiếu xác nhận (`confirm_known = 2`, `confirm_unknown = 3`).
 
 ---
 

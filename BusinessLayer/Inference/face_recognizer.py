@@ -50,6 +50,49 @@ def _prepare_onnxruntime():
     return ort
 
 
+def _patch_insightface_align() -> None:
+    """Vá lỗi tương thích của insightface==2.0 với scikit-image>=0.26 trong `face_align.estimate_norm`.
+
+    Trong insightface 2.0, tác giả gọi `tform.from_estimate(lmk, dst)` nhưng không gán lại biến `tform`
+    (do `from_estimate` là classmethod trả về đối tượng mới), khiến ma trận biến đổi M luôn là ma trận đơn vị
+    và `norm_crop` cắt nhầm góc trên-trái 112x112 thay vì căn chỉnh khuôn mặt.
+    """
+    try:
+        from insightface.utils import face_align  # noqa: PLC0415
+        from skimage import transform as trans  # noqa: PLC0415
+    except Exception:
+        return
+
+    probe = np.array([[108.0, 111.0], [149.0, 112.0], [126.0, 129.0], [111.0, 156.0], [143.0, 157.0]], dtype=np.float32)
+    try:
+        m_test = face_align.estimate_norm(probe, 112)
+        if not np.allclose(m_test, np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)):
+            return  # bản insightface không bị lỗi
+    except Exception:
+        return
+
+    def _fixed_estimate_norm(lmk, image_size=112, mode="arcface"):
+        assert lmk.shape == (5, 2)
+        assert image_size % 112 == 0 or image_size % 128 == 0
+        if image_size % 112 == 0:
+            ratio = float(image_size) / 112.0
+            diff_x = 0.0
+        else:
+            ratio = float(image_size) / 128.0
+            diff_x = 8.0 * ratio
+        dst = face_align.arcface_dst * ratio
+        dst[:, 0] += diff_x
+        if hasattr(trans.SimilarityTransform, "from_estimate"):
+            tform = trans.SimilarityTransform.from_estimate(lmk, dst)
+        else:
+            tform = trans.SimilarityTransform()
+            tform.estimate(lmk, dst)
+        return tform.params[0:2, :]
+
+    face_align.estimate_norm = _fixed_estimate_norm
+    log.info("Đã áp dụng bản vá căn chỉnh khuôn mặt (face_align.estimate_norm) cho insightface + scikit-image.")
+
+
 class FaceRecognizer:
     def __init__(self, face_model_dir, det_size=(320, 320), det_thresh=0.5,
                  head_ratio=0.6, min_face_px=36, providers=None, provider_options=None,
@@ -62,6 +105,7 @@ class FaceRecognizer:
         self.det_thresh = det_thresh
         self.device_type = device_type
 
+        _patch_insightface_align()
         _prepare_onnxruntime()
 
         # Các cấu hình thử lần lượt: (providers, provider_options)
@@ -92,6 +136,7 @@ class FaceRecognizer:
 
     # ------------------------------------------------------------------ nội bộ
     def _build_app(self, providers: list, provider_options):
+        _patch_insightface_align()
         from insightface.app import FaceAnalysis  # import trễ: nạp nặng
 
         kwargs = dict(name="buffalo_s", root=self.face_model_dir, providers=providers,
