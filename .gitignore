@@ -9,9 +9,11 @@ Tools/benchmark/result
 Tools/benchmark/yolov8n.pt
 Tools/benchmark/coco128.yaml
 Tools/benchmark/input.mp4
+Tools/benchmark/runs
 DataLayer/known_faces.pkl
 Tools/benchmark/yolov8n_*
 Tools/benchmark/yolov*
+Tests
 Data
 logs
 input.jpg

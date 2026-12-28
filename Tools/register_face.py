@@ -32,7 +32,8 @@ CURRENT_FILE  = Path(__file__).resolve()
 MODELS_DIR    = CURRENT_FILE.parent.parent / "Models"
 
 # Đường dẫn model YOLO OpenVINO (thư mục xuất từ `yolo export format=openvino`)
-YOLO_MODEL    = MODELS_DIR / "yolov26n_640_openvino_model"  # thư mục chứa *.xml
+# Mặc định dùng yolov8n_640 (nhẹ, nhanh); có thể đổi sang yolov8s_640_openvino_model để phát hiện người/mặt chuẩn hơn
+YOLO_MODEL    = MODELS_DIR / "yolov8n_640_openvino_model"  # thư mục chứa *.xml
 
 # Thư mục chứa model InsightFace (buffalo_s)
 FACE_MODEL_DIR = MODELS_DIR / "face_models"
