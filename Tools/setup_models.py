@@ -46,10 +46,10 @@ YOLO_MODELS: list[ModelConfig] = [
         quantize='FP16',
     ),
     ModelConfig(
-        target_filename='yolov26n.pt',
-        candidates=['yolo26n.pt', 'yolov26n.pt'],
+        target_filename='yolov8s.pt',
+        candidates=['yolov8s.pt'],
         export_sizes=[640, 320],
-        export_prefix='yolov26n',
+        export_prefix='yolov8s',
         quantize='FP16',
     ),
     # ── Thêm model mới vào đây ──────────────────────────────────────────────
